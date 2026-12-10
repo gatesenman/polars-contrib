@@ -37,6 +37,12 @@ impl PolarsRound for DatetimeChunked {
                     // ... yes we can! Weeks, months, and time zones require extra logic.
                     // But in this simple case, it's just simple integer arithmetic.
                     let every = every_parsed.duration(self.time_unit());
+                    // every shorter than the column time unit (e.g. 1ns on us) or a
+                    // zero-length duration converts to 0; avoid `% 0` in fast_truncate.
+                    // Same as dt.truncate's fast path (#24832 / #24816).
+                    if every == 0 {
+                        return Ok(self.clone());
+                    }
                     return Ok(self
                         .physical()
                         .apply_values(|t| fast_round(t, every))
@@ -140,5 +146,41 @@ impl PolarsRound for DateChunked {
             },
         };
         Ok(out?.into_date())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn us_datetime(values: &[i64]) -> DatetimeChunked {
+        Int64Chunked::new(PlSmallStr::EMPTY, values)
+            .into_datetime(TimeUnit::Microseconds, None)
+    }
+
+    #[test]
+    fn round_every_shorter_than_unit_returns_unchanged() {
+        let s = us_datetime(&[1_000_000]);
+        let every = StringChunked::new(PlSmallStr::EMPTY, &["1ns"]);
+        let out = s.round(&every, None).unwrap();
+        assert_eq!(out.physical().get(0), Some(1_000_000));
+    }
+
+    #[test]
+    fn round_zero_duration_returns_unchanged() {
+        let s = us_datetime(&[1_000_000]);
+        let every = StringChunked::new(PlSmallStr::EMPTY, &["0d"]);
+        let out = s.round(&every, None).unwrap();
+        assert_eq!(out.physical().get(0), Some(1_000_000));
+    }
+
+    #[test]
+    fn round_zero_duration_null_row_no_panic() {
+        let s = Int64Chunked::new(PlSmallStr::EMPTY, &[None, Some(1_000_000i64)])
+            .into_datetime(TimeUnit::Microseconds, None);
+        let every = StringChunked::new(PlSmallStr::EMPTY, &["0ns"]);
+        let out = s.round(&every, None).unwrap();
+        assert_eq!(out.physical().get(0), None);
+        assert_eq!(out.physical().get(1), Some(1_000_000));
     }
 }

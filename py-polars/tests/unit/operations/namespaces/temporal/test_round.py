@@ -287,3 +287,16 @@ def test_round_by_expr_invalid_duration_31197() -> None:
     df = pl.DataFrame({"t": [datetime(2020, 1, 1)] * 2, "every": ["1d", "invalid"]})
     with pytest.raises(pl.exceptions.InvalidOperationError):
         df.select(pl.col("t").dt.round(pl.col("every")))
+
+
+def test_round_every_zero_or_shorter_than_unit_31510() -> None:
+    """Fast path must not panic when every converts to 0 (#31510)."""
+    s = pl.Series([1_000_000], dtype=pl.Datetime("us"))
+    # every shorter than the time unit: same as dt.truncate — values unchanged.
+    assert_series_equal(s.dt.round("1ns"), s)
+    # zero-length duration on the same fast path: return unchanged (matches truncate).
+    assert_series_equal(s.dt.round("0d"), s)
+    assert_series_equal(s.dt.round("0ns"), s)
+    # null rows used to panic too.
+    s_null = pl.Series([None], dtype=pl.Datetime("us"))
+    assert_series_equal(s_null.dt.round("1ns"), s_null)
