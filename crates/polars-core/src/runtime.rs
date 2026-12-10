@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,17 +8,19 @@ use rayon::{ThreadPool, ThreadPoolBuilder, Yield};
 
 pub struct RAYON;
 
-// Thread locals to allow disabling threading for specific threads.
+// Single-thread pool used when ALLOW_RAYON_THREADS is false on a non-pool
+// thread. Do not use ThreadPoolBuilder::use_current_thread(): that registers
+// the calling thread as a 1-thread rayon pool that rayon never unregisters,
+// so later rayon work on the same thread stays single-threaded even after
+// ALLOW_RAYON_THREADS is restored (#31506).
 #[cfg(any(target_os = "emscripten", not(target_family = "wasm")))]
-thread_local! {
-    static NOOP_POOL: RefCell<ThreadPool> = RefCell::new(
-        ThreadPoolBuilder::new()
-            .use_current_thread()
-            .num_threads(1)
-            .build()
-            .expect("could not create no-op thread pool")
-    );
-}
+static NOOP_POOL: LazyLock<ThreadPool> = LazyLock::new(|| {
+    ThreadPoolBuilder::new()
+        .num_threads(1)
+        .thread_name(|i| format!("polars-rayon-noop-{i}"))
+        .build()
+        .expect("could not create no-op thread pool")
+});
 
 impl RAYON {
     pub fn install<OP, R>(&self, op: OP) -> R
@@ -153,7 +154,7 @@ impl RAYON {
         {
             op(&THREAD_POOL)
         } else {
-            NOOP_POOL.with(|v| op(&v.borrow()))
+            op(&NOOP_POOL)
         }
     }
 
@@ -229,3 +230,47 @@ pub static THREAD_POOL: LazyLock<ThreadPool> = LazyLock::new(|| {
 });
 
 pub use polars_async::ASYNC;
+
+
+#[cfg(all(test, any(target_os = "emscripten", not(target_family = "wasm"))))]
+mod allow_rayon_threads_tests {
+    use std::collections::HashSet;
+    use std::time::Duration;
+
+    use rayon::prelude::*;
+
+    use super::*;
+
+    fn threads_used_by_par_iter() -> usize {
+        (0..64)
+            .into_par_iter()
+            .map(|_| {
+                std::thread::sleep(Duration::from_millis(2));
+                std::thread::current().id()
+            })
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
+    #[test]
+    fn allow_rayon_threads_restore_does_not_stick_single_thread() {
+        // Run off the global rayon pool so ALLOW_RAYON_THREADS=false takes the
+        // NOOP_POOL path, matching the issue repro.
+        std::thread::spawn(|| {
+            let before = threads_used_by_par_iter();
+            assert!(before > 1, "expected multi-thread before toggle, got {before}");
+
+            polars_async::executor::ALLOW_RAYON_THREADS.set(false);
+            RAYON.install(|| ());
+            polars_async::executor::ALLOW_RAYON_THREADS.set(true);
+
+            let after = threads_used_by_par_iter();
+            assert!(
+                after > 1,
+                "expected multi-thread after restoring ALLOW_RAYON_THREADS, got {after}"
+            );
+        })
+        .join()
+        .unwrap();
+    }
+}
