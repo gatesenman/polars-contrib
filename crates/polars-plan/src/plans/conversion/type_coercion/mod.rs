@@ -1722,9 +1722,18 @@ fn can_cast_to_lossless(to: &DataType, from: &DataType) -> PolarsResult<()> {
             // of expressible integers:
             let max_int_value = 10i128.pow((*p_to - *s_to) as u32) - 1;
             let min_int_value = -max_int_value;
-            // The datatype's range must fit in the decimal datatype's range:
-            max_int_value >= dt.max().unwrap().value().extract::<i128>().unwrap()
-                && min_int_value <= dt.min().unwrap().value().extract::<i128>().unwrap()
+            // UInt128's max/min do not fit in i128; treat that as not lossless,
+            // matching UInt64 on decimals that cannot hold the full integer range.
+            // (#31509)
+            match (
+                dt.max().unwrap().value().extract::<i128>(),
+                dt.min().unwrap().value().extract::<i128>(),
+            ) {
+                (Some(dt_max), Some(dt_min)) => {
+                    max_int_value >= dt_max && min_int_value <= dt_min
+                },
+                _ => false,
+            }
         },
         // The target unit must be at least as fine as the source unit. A cast
         // between naive and time zone aware datetimes changes their meaning.
@@ -1772,4 +1781,34 @@ fn can_cast_to_lossless(to: &DataType, from: &DataType) -> PolarsResult<()> {
         polars_bail!(InvalidOperation: "cannot cast losslessly from {} to {}", from, to)
     }
     Ok(())
+}
+
+
+#[cfg(all(test, feature = "dtype-decimal", feature = "dtype-u128"))]
+mod can_cast_to_lossless_tests {
+    use super::*;
+
+    #[test]
+    fn uint128_to_decimal_is_not_lossless_no_panic() {
+        // UInt128 max does not fit in i128; must not unwrap-panic (#31509).
+        let err = can_cast_to_lossless(&DataType::Decimal(10, 2), &DataType::UInt128).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot cast losslessly"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn uint64_to_small_decimal_is_not_lossless() {
+        let err = can_cast_to_lossless(&DataType::Decimal(10, 2), &DataType::UInt64).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot cast losslessly"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn uint16_to_decimal_can_be_lossless() {
+        can_cast_to_lossless(&DataType::Decimal(10, 2), &DataType::UInt16).unwrap();
+    }
 }
