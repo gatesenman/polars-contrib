@@ -28,6 +28,12 @@ pub fn search_sorted(
         );
     }
 
+    // Kept for nested dtypes that contain a categorical: `to_physical_repr` drops the
+    // categorical mapping, and without it row encoding orders categoricals by their
+    // physical codes instead of by their strings, which is the order `sort` uses (#31552).
+    let logical_s = s;
+    let logical_search_values = search_values;
+
     let s = s.to_physical_repr();
     let search_values = search_values.to_physical_repr();
     let phys_dtype = s.dtype();
@@ -95,16 +101,21 @@ pub fn search_sorted(
             Ok(IdxCa::new_vec(s.name().clone(), idx))
         },
         dt if dt.is_nested() => {
+            let (s, search_values): (&Series, &Series) = if original_dtype.contains_categoricals() {
+                (logical_s, logical_search_values)
+            } else {
+                (&s, &search_values)
+            };
             let ca = _get_rows_encoded_ca(
                 "".into(),
-                &[s.as_ref().clone().into_column()],
+                &[s.clone().into_column()],
                 &[descending],
                 &[false],
                 true,
             )?;
             let search_values = _get_rows_encoded_ca(
                 "".into(),
-                &[search_values.as_ref().clone().into_column()],
+                &[search_values.clone().into_column()],
                 &[descending],
                 &[false],
                 true,
@@ -113,5 +124,127 @@ pub fn search_sorted(
             Ok(IdxCa::new_vec(s.name().clone(), idx))
         },
         _ => polars_bail!(opq = search_sorted, original_dtype),
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "dtype-categorical",
+    feature = "dtype-struct",
+    feature = "dtype-array"
+))]
+mod tests {
+    use polars_core::chunked_array::builder::{
+        AnonymousOwnedListBuilder, CategoricalChunkedBuilder,
+    };
+
+    use super::*;
+
+    /// A `Categorical` series holding `values`, where the categories "c", "b", "a" are
+    /// registered in that order, so the physical codes do not follow the string order.
+    fn categorical(values: &[&str]) -> Series {
+        let cats = Categories::new(
+            "search_sorted_nested_test".into(),
+            PlSmallStr::EMPTY,
+            CategoricalPhysical::U32,
+        );
+        let dtype = DataType::Categorical(cats.clone(), cats.mapping());
+        let mut builder =
+            CategoricalChunkedBuilder::<Categorical32Type>::new(PlSmallStr::EMPTY, dtype);
+        for v in ["c", "b", "a"] {
+            builder.append_str(v).unwrap();
+        }
+        for v in values {
+            builder.append_str(v).unwrap();
+        }
+        // Drop the three registration rows.
+        builder.finish().into_series().slice((3i64, usize::MAX))
+    }
+
+    fn list_of(values: &Series) -> Series {
+        let mut builder = AnonymousOwnedListBuilder::new(
+            PlSmallStr::EMPTY,
+            values.len(),
+            Some(values.dtype().clone()),
+        );
+        for i in 0..values.len() {
+            builder
+                .append_series(&values.slice((i as i64, 1usize)))
+                .unwrap();
+        }
+        builder.finish().into_series()
+    }
+
+    fn struct_of(values: &Series) -> Series {
+        let field = values.clone().with_name("x".into());
+        StructChunked::from_series(PlSmallStr::EMPTY, values.len(), [&field].into_iter())
+            .unwrap()
+            .into_series()
+    }
+
+    fn array_of(values: &Series) -> Series {
+        ArrayChunked::from_aligned_values(
+            PlSmallStr::EMPTY,
+            values.dtype(),
+            1,
+            values.chunks().to_vec(),
+            values.len(),
+        )
+        .into_series()
+    }
+
+    fn idx(s: &IdxCa) -> Vec<Option<IdxSize>> {
+        s.iter().collect()
+    }
+
+    #[test]
+    fn nested_categorical_search_sorted_follows_string_order() {
+        let cats = categorical(&["a", "b", "b", "c"]);
+        let strings = Series::new(PlSmallStr::EMPTY, ["a", "b", "b", "c"]);
+        let cat_needles = categorical(&["b", "a", "c", "d"]);
+        let str_needles = Series::new(PlSmallStr::EMPTY, ["b", "a", "c", "d"]);
+
+        for nest in [list_of as fn(&Series) -> Series, struct_of, array_of] {
+            let s = nest(&cats);
+            let expected = nest(&strings);
+            let needles = nest(&cat_needles);
+            let expected_needles = nest(&str_needles);
+            for side in [
+                SearchSortedSide::Any,
+                SearchSortedSide::Left,
+                SearchSortedSide::Right,
+            ] {
+                for descending in [false, true] {
+                    let (s, expected, needles, expected_needles) = if descending {
+                        (
+                            s.reverse(),
+                            expected.reverse(),
+                            needles.reverse(),
+                            expected_needles.reverse(),
+                        )
+                    } else {
+                        (
+                            s.clone(),
+                            expected.clone(),
+                            needles.clone(),
+                            expected_needles.clone(),
+                        )
+                    };
+                    let got = search_sorted(&s, &needles, side, descending).unwrap();
+                    let want =
+                        search_sorted(&expected, &expected_needles, side, descending).unwrap();
+                    assert_eq!(
+                        idx(&got),
+                        idx(&want),
+                        "side={side:?} descending={descending} dtype={:?}",
+                        s.dtype()
+                    );
+                    // Searching the sorted series itself.
+                    let got = search_sorted(&s, &s, side, descending).unwrap();
+                    let want = search_sorted(&expected, &expected, side, descending).unwrap();
+                    assert_eq!(idx(&got), idx(&want));
+                }
+            }
+        }
     }
 }

@@ -246,3 +246,41 @@ def test_search_sorted_extension(storage: pl.DataType, values: list[Any]) -> Non
     q = pl.LazyFrame({"a": s, "b": [0, 1, 2, 3]}).set_sorted("a")
     out = q.group_by("a", maintain_order=True).agg(pl.col.b.last()).collect()
     assert_frame_equal(out, pl.DataFrame({"a": s.gather([1, 3]), "b": [1, 3]}))
+
+
+@pytest.mark.parametrize(
+    ("dtype", "string_dtype", "nest"),
+    [
+        (pl.List(pl.Categorical), pl.List(pl.String), lambda v: [[x] for x in v]),
+        (pl.Array(pl.Categorical, 1), pl.Array(pl.String, 1), lambda v: [[x] for x in v]),
+        (
+            pl.Struct({"x": pl.Categorical}),
+            pl.Struct({"x": pl.String}),
+            lambda v: [{"x": x} for x in v],
+        ),
+    ],
+)
+@pytest.mark.parametrize("side", ["any", "left", "right"])
+def test_search_sorted_nested_categorical_31552(
+    dtype: pl.DataType,
+    string_dtype: pl.DataType,
+    nest: Any,
+    side: SearchSortedSide,
+) -> None:
+    # Register "c" and "b" before "a", so the physical codes don't follow the string order.
+    # The series has to stay alive to keep the codes assigned.
+    codes = pl.Series(["c", "b", "a"], dtype=pl.Categorical)
+    assert codes.len() == 3
+
+    s = pl.Series(nest(["a", "b", "b", "c"]), dtype=dtype)
+    expected = pl.Series(nest(["a", "b", "b", "c"]), dtype=string_dtype)
+    assert_series_equal(
+        s.search_sorted(s, side=side), expected.search_sorted(expected, side=side)
+    )
+
+    needles = pl.Series(nest(["b", "a", "c", "d"]), dtype=dtype)
+    expected_needles = pl.Series(nest(["b", "a", "c", "d"]), dtype=string_dtype)
+    assert_series_equal(
+        s.search_sorted(needles, side=side),
+        expected.search_sorted(expected_needles, side=side),
+    )
